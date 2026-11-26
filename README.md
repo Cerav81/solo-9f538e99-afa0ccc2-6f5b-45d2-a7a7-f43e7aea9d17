@@ -53,21 +53,62 @@ docker compose up --build
   - 同批设备号不可重复
   - 状态取值：`maintenance` / `overhaul` / `in_service`
 
-### 副本回放（手动）
+### 副本回放（手动，支持编号幂等）
 
 - `POST /replica/advance`：按提交顺序回放，每个提交一个事务（read_index 变更 +
-  进度推进一起落盘），返回本次应用的提交号列表。
-- `GET /replica/status`：主/副本提交号、待回放提交、故障设置。
-- `POST /replica/fault` / `DELETE /replica/fault`：注入/清除回放故障（在指定提交
-  的事务开启前中断，进度不变，清除后再推进即接续）。
+  进度推进一起落盘）。不带编号时返回本次应用的提交号列表，遇故障仍返回 `409`。
+- **带编号**（`run_id`，也接受 `id` / `no` / `round_id` / `request_id` /
+  `Idempotency-Key` 头，或路径 `POST /replica/runs/{编号}` 等）：开启/续跑一个
+  幂等轮次，返回完整**回执**（拦截也以 `200` 回执给出）。同号只推进一轮，沿用
+  首次的 `max_commits`（上限）与首次调用时的主库末号 `primary_head`；已落盘提交
+  仍占上限额度但不重读正文。回执含：
+  - `applied_commits`：已落盘号（另附 `persisted_commits` 等别名）；
+  - `blocked_seq`：已确定的拦截号（无则 `null`，另附 `block` 对象）；
+  - `finished`：该编号是否已结束封板（被拦也算结束，需清除后**另开新号**续跑）；
+  - `commits[*].read_rows` / `staged_rows`：各笔实读、暂存条数。
+- `GET /replica/receipt/{编号}`（等价路径 `/replica/runs/{编号}`、
+  `/replica/rounds/{编号}`、`/receipt/{编号}`，也可 `GET /replica/receipt?run_id=`，
+  或 `POST /replica/receipt` 带编号体）：凭编号查回执，标明 `finished`，**只读取、
+  不推进副本**。结束后同号（含再次 `POST /replica/advance`）只回冻结的原回执。
+- `GET /replica/status`：主/副本提交号、待回放提交、故障设置；可选 `?run_id=`
+  附带该编号回执。
+- `POST /replica/fault` / `DELETE /replica/fault`：注入/清除回放故障。故障行与
+  `replica_fault_event` 的 arm/clear 事件在同一事务持久化；即使在“停读”窗口内
+  设入后又清除，本轮仍可凭 arm 事件确定拦截号。
 
-CLI 形式（可模拟进程级崩溃）：
+CLI 形式（可模拟进程级崩溃，编号与 HTTP 互通）：
 
 ```bash
 python -m scripts.replay --max-commits 5
-python -m scripts.replay --crash-at 3   # seq3 落盘后 os._exit，模拟 kill -9
+python -m scripts.replay --crash-at 3   # seq3 落盘后、回执冻结/打印前 os._exit
 python -m scripts.replay --status
+
+python -m scripts.replay --id R1 --max-commits 3
+python -m scripts.replay R1 --json      # 位置参数给编号，只输出回执 JSON
+# 崩溃/回包丢失后，可换 /docs 用同一 R1 重试；或 CLI 同号重试：
+python -m scripts.replay --id R1
 ```
+
+CLI 与服务共用同一个副本 SQLite 文件，因此 CLI 崩溃后可在 `/docs` 用同号续跑/查回执。
+`--id` 也写作 `--run-id/--no/--number/--key/--idempotency-key`，或用位置参数。
+
+### 断点修复与读取/内存约束
+
+旧实现“先查故障 → 读正文 → 直接落盘”，在命令行读正文期间由 `/docs` 设入并确认的
+故障可能赶不上检查，导致该笔仍落盘。现在：
+
+1. 正文读取阶段**不持有副本写事务**，按每批 `READ_BATCH_SIZE = 128` 用
+   `fetchmany` 流式读取，应用内存同一时刻最多留 128 条日志；
+2. 读出的正文写入 `replay_stage` 暂存，每个轮次键同时只暂存**一份当笔正文**，
+   完整后在 `replay_stage_meta` 打标，重试直接用暂存、不再读主库；
+3. 落盘前 `BEGIN IMMEDIATE` 取副本写锁，在事务内复检
+   `replica_progress` / `replica_fault` / `replica_fault_event`，再回放暂存、
+   推进度、写各笔计量并同事务提交。与 `/fault` 的写事务由 SQLite 锁串行：
+   只要设故障事务先提交并得到接口确认，本笔必被拦截、绝不落盘。
+
+因此无论从 `/docs` 还是命令行推进，在“停读主库日志”的断点处都不持锁，设故障、
+清故障、主库批写和 `/query` 均可先完成（API 进程内端点仍由 RLock 串行化，
+CLI 是独立进程，走 SQLite 锁/WAL）。
 
 ### 查询 `POST /query`
 
@@ -103,8 +144,15 @@ python -m scripts.replay --status
 - 回放按提交顺序进行；每个提交的索引变更与 `replica_progress` 在同一事务，
   崩溃时未提交事务整体回滚，已提交提交不丢，重启后从 `last_seq+1` 接续，
   不会重复回放。
-- 故障注入在目标提交事务开启前抛错，故障提交及之后提交本次都不应用；
-  清除故障后再次 `advance` 即从断点继续。
+- 故障注入在目标提交落盘前的原子复检处中断，故障提交及之后提交本次都不应用；
+  故障行与 arm 事件持久化在副本文件中，**旧卷重启后断点仍有效**。清除故障后
+  再次推进即从最后完整提交继续；对已封板的编号需另开新号续跑。
+- 编号轮次 `replay_run` / `replay_run_commit` 与业务数据在同一副本文件：
+  轮次参数（首次上限、首次主库末号）、各笔实读/暂存计量、冻结回执均持久化，
+  因此 `--crash-at`（落盘后、回执前 `os._exit`）或回包丢失后，可换入口同号
+  重试；同号并发只推进一轮，结束后同号永远回原回执。
+- 新增表均为 `CREATE TABLE IF NOT EXISTS`，旧数据卷启动时自动迁移，不丢
+  `replica_progress` / `replica_fault` 等旧表数据。
 
 ## 6. 并发与快照
 
@@ -117,7 +165,7 @@ python -m scripts.replay --status
 ## 7. 测试与演练
 
 ```bash
-pytest tests/ -q          # 20 个测试：批量事务、计量、限额、故障、崩溃接续
+pytest tests/ -q          # 批量事务、计量、限额、故障、崩溃接续、编号幂等
 python scripts/demo.py    # 对运行中的服务跑完整端到端脚本
 ```
 
@@ -128,6 +176,9 @@ python scripts/demo.py    # 对运行中的服务跑完整端到端脚本
 - 两条查询路径的结果一致性、精确计量、额度整批报错、落后时不推进副本
 - CLI `os._exit` 崩溃后从最近完成提交接续
 - HTTP 层 200/400/409/422 行为
+- 停读断点处设故障（含设后即清）必拦截该笔、不污染后续；旧卷重启故障/回执仍在
+- 编号幂等：同号只推进一轮、沿用首次上限与主库末号、崩溃后换入口同号续跑、
+  结束后同号回冻结原回执；各笔实读/暂存条数与 128 分批读取
 
 ## 8. 已知缺项（演练范围外）
 

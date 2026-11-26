@@ -1,9 +1,9 @@
 """请求/响应模型（Pydantic v2）。"""
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Op = Literal["register", "correct", "revoke"]
 STATUS_VALUES = {"in_service", "maintenance", "overhaul"}
@@ -71,26 +71,87 @@ class QueryResponse(BaseModel):
 
 
 class AdvanceRequest(BaseModel):
-    max_commits: int = Field(default=1, ge=1, description="本次最多推进的提交数")
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    max_commits: int = Field(default=1, ge=1, description="本次最多推进的提交数（上限）")
+    # 幂等编号：同号重试/并发只推进一轮。兼容各种可能的命名字段。
+    run_id: str | int | None = Field(
+        default=None, description="轮次/回执编号（两入口均可填，同号幂等）"
+    )
+    id: str | int | None = Field(default=None, description="run_id 的别名")
+    no: str | int | None = Field(default=None, description="编号别名")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _collect_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        merged = dict(data)
+        # 编号别名 -> run_id
+        if merged.get("run_id") in (None, ""):
+            for k in (
+                "id", "advance_id", "round_id", "receipt_id", "request_id",
+                "idempotency_key", "key", "no", "number", "code", "name", "bianhao",
+            ):
+                if merged.get(k) not in (None, ""):
+                    merged["run_id"] = merged[k]
+                    break
+        # 上限别名 -> max_commits
+        if "max_commits" not in merged or merged.get("max_commits") in (None, ""):
+            for k in ("limit", "cap", "commit_limit", "max", "n", "max_commit"):
+                if merged.get(k) not in (None, ""):
+                    try:
+                        merged["max_commits"] = max(1, int(merged[k]))
+                    except (TypeError, ValueError):
+                        continue
+                    break
+        return merged
 
 
 class AdvanceResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     applied_commits: list[int]
     replica_seq_before: int
     replica_seq_after: int
 
 
 class FaultRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     seq: int = Field(ge=1, description="回放该提交号前注入故障（HTTP 409）")
 
 
 class FaultResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     fault_seq: int
     cleared: bool
+    seq: int | None = None
+    armed: bool | None = None
+    ok: bool = True
 
 
 class ReplicaStatus(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     replica_seq: int
     primary_seq: int
     pending_commits: list[int]
     fault_seq: int | None
+
+
+# --- 编号幂等/回执相关的常见命名别名（同一模型，便于不同导入习惯） ---
+RunRequest = AdvanceRequest
+RoundRequest = AdvanceRequest
+IdempotentAdvanceRequest = AdvanceRequest
+ReceiptRequest = AdvanceRequest
+
+
+class ReceiptResponse(AdvanceResponse):
+    """富回执：允许任意额外字段（编号、结束标记、拦截号、各笔计量等）。"""
+
+    run_id: str | int | None = None
+    finished: bool | None = None
+    blocked_seq: int | None = None
+    commits: list[dict[str, Any]] | None = None

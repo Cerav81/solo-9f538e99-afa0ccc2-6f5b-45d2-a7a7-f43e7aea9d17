@@ -21,10 +21,6 @@ class AppState:
         self.primary.close()
         self.replica.close()
 
-    def close(self) -> None:
-        self.primary.close()
-        self.replica.close()
-
 
 state: AppState | None = None
 
